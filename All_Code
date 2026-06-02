@@ -1,0 +1,793 @@
+
+```{r, eval=FALSE}
+# install.packages("knitr")
+# install.packages("rmarkdown")
+# install.packages("plyr")
+# install.packages("SDLfilter")
+
+library(rmarkdown)
+library(knitr)
+library(plyr)
+library(SDLfilter)
+```
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+Set the working directory & merging the data
+```{r, eval=FALSE}
+setwd("C:/Users/mcdou/OneDrive/Desktop/BaileyData/Loggerhead_Data")
+temp<-list.files(pattern="*.csv")
+myfiles<-lapply(temp, function(x) read.csv(x, header=T, strip.white=T))
+loggerhead_merge<-rbind.fill(myfiles)
+write.csv(loggerhead_merge, "total_loggerhead.csv")
+head(loggerhead_merge)
+```
+
+#Loading the merged file
+```{r, eval=FALSE}
+turtle_all<-read.csv("C:/Users/mcdou/OneDrive/Desktop/BaileyData/Loggerhead_Data/total_loggerhead.csv", header=T, strip.white=T)
+
+```
+
+#Make DateTime column &convert date to POSIXct
+```{r, eval=FALSE}
+# Clean Day column and convert %b -> %m
+turtle_all$Day <- format(
+  as.Date(turtle_all$Day, format = "%d-%b-%y"),
+  "%Y-%m-%d"
+)
+
+# Build POSIXct DateTime
+turtle_all$DateTime <- as.POSIXct(
+  paste(turtle_all$Day, turtle_all$Time),
+  format = "%Y-%m-%d %H:%M:%S",
+  tz = "UTC"
+) + 10*60*60
+```
+
+# Correct no. GPS satellites & Residual<30 this step removes locations generated from low numbers of satelites
+```{r, eval=FALSE}
+turtle_all$qi<-with(turtle_all, ifelse(is.na(Bad.Sats), Satellites, Satellites-Bad.Sats))
+
+turtle_all<-with(turtle_all, turtle_all[Residual<30 & !is.na(Residual),])
+```
+
+
+
+# remove all unnecessary columns and rename 
+```{r, eval=FALSE}
+loggerhead_merge_01<-with(turtle_all, data.frame(id=Name, DateTime, lat=Latitude, lon=Longitude, qi))
+```
+
+
+# Remove duplicates #
+```{r, eval=FALSE}
+loggerhead_merge.dup <- dupfilter(loggerhead_merge_01)
+```
+
+
+#Threshold speeds --> This chunk of code identifies biologically improbable travel speeds
+```{r, eval=FALSE}
+V_loggerhead<-vmax(loggerhead_merge.dup)
+VLP_loggerhead <-vmaxlp(loggerhead_merge.dup)
+```
+
+
+#Filter --> This chunk of code deletes data that exceeds the threshold
+```{r, eval=FALSE}
+loggerhead_merge.dup.dd <-ddfilter(loggerhead_merge.dup, vmax=V_loggerhead, vmaxlp=8)
+head(loggerhead_merge.dup.dd)
+```
+
+#Write as a csv.
+```{r, eval=FALSE}
+write.csv(loggerhead_merge.dup.dd, "loggerhead_filtered2.csv")
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r, eval=FALSE}
+library(dplyr)
+library(lubridate)
+library(suncalc)
+
+daynight <- read.csv(
+  "C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_filtered3.csv"
+)
+
+daynight <- daynight %>%
+  mutate(
+    DateTime = force_tz(
+      as.POSIXct(trimws(DateTime), format = "%m/%d/%Y %H:%M"),
+      "Australia/Brisbane"
+    ),
+    date = as.Date(DateTime)
+  )
+
+# Representative lat/lon for the study area
+mean_lat <- mean(daynight$lat, na.rm = TRUE)
+mean_lon <- mean(daynight$lon, na.rm = TRUE)
+```
+
+```{r, eval=FALSE}
+sun_input <- daynight %>%
+  distinct(date) %>%
+  mutate(lat = mean_lat, lon = mean_lon)
+```
+
+```{r, eval=FALSE}
+sun_times <- suncalc::getSunlightTimes(
+  data = sun_input,
+  keep = c("dawn", "sunrise", "sunset", "dusk"),
+  tz = "Australia/Brisbane"
+) %>%
+  distinct(date, .keep_all = TRUE)
+
+daynight <- daynight %>%
+  left_join(
+    sun_times %>% select(date, dawn, sunrise, sunset, dusk),
+    by = "date",
+    relationship = "many-to-one"
+  )
+
+daynight <- daynight %>%
+  mutate(
+    diel_period = case_when(
+      DateTime >= sunrise & DateTime < sunset ~ "Day",
+      (DateTime >= dawn & DateTime < sunrise) |
+      (DateTime >= sunset & DateTime < dusk) ~ "Twilight",
+      TRUE ~ "Night"
+    )
+  )
+```
+
+```{r, eval=FALSE}
+write.csv(
+  daynight,
+  "C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_diel_periods.csv",
+  row.names = FALSE
+)
+```
+
+
+
+```{r, eval=FALSE}
+library(dplyr)
+library(lubridate)
+library(suncalc)
+
+# Load the data first, then count points per turtle
+points_per_turtle <- read.csv("C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_behaviour.csv") %>%
+  group_by(id) %>%
+  summarise(n_points = n())
+
+# Then calculate SE
+mean_points <- mean(points_per_turtle$n_points)
+sd_points <- sd(points_per_turtle$n_points)
+n_turtles <- nrow(points_per_turtle)
+se_points <- sd_points / sqrt(n_turtles)
+
+cat("Mean GPS points per turtle:", round(mean_points, 1), "\n")
+cat("Standard deviation:", round(sd_points, 1), "\n")
+cat("Standard error:", round(se_points, 1), "\n")
+```
+
+
+```{r, eval=FALSE}
+library(adehabitatLT)
+library(zoo)
+library(dplyr)
+library(sf)
+library(ggplot2)
+
+# ── 1. Load data ──────────────────────────────────────────────────────────────
+raw <- read.csv("loggerhead_with_sunrise_sunset_v2.csv")
+
+# ── 2. Parse datetime and remap qi → Argos location class ────────────────────
+qi_to_lc <- c("4" = "B", "5" = "0", "6" = "1", "7" = "2", "8" = "3", "9" = "G")
+
+raw <- raw %>%
+  mutate(
+    DateTime    = as.POSIXct(DateTime, format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    sunrise     = as.POSIXct(sunrise,  format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    sunset      = as.POSIXct(sunset,   format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    lc          = qi_to_lc[as.character(qi)],
+    diel_period = as.factor(diel_period)
+  ) %>%
+  filter(!is.na(DateTime), !is.na(lon), !is.na(lat)) %>%
+  arrange(id, DateTime)
+
+# ── 3. Filter to usable turtles ─────────────────────────────────────────
+usable_ids <- c(62084, 62090, 133759, 133766, 133767, 133768, 196454, 196456, 196459, 196460, 196462,196463,196464, 196466, 196467, 196469, 196473)
+
+raw <- raw %>%
+  filter(id %in% usable_ids)
+
+# ── 4. Project coordinates ────────
+tracks_sf <- raw %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>%
+  st_transform(crs = 3577)   # GDA94 / Australian Albers — appropriate for Australia
+
+raw <- raw %>%
+  mutate(
+    x = st_coordinates(tracks_sf)[, 1],
+    y = st_coordinates(tracks_sf)[, 2]
+  )
+
+# ── 4b. Check for and remove duplicate timestamps ─────────────────────────────
+# See how many duplicates exist per turtle
+raw %>%
+  group_by(id, DateTime) %>%
+  filter(n() > 1) %>%
+  summarise(n_dups = n(), .groups = "drop") %>%
+  print()
+
+# Keep only the first record per turtle per timestamp
+raw <- raw %>%
+  group_by(id, DateTime) %>%
+  slice_max(order_by = qi, n = 1, with_ties = FALSE) %>%  # keeps highest quality fix
+  ungroup()
+
+# Confirm duplicates are gone
+cat("Remaining duplicates:", sum(duplicated(paste(raw$id, raw$DateTime))), "\n")
+
+# ── 5. Build adehabitatLT trajectory object ───────────────────────────────────
+ltraj_obj <- as.ltraj(
+  xy   = raw[, c("x", "y")],
+  date = raw$DateTime,
+  id   = as.factor(raw$id)
+)
+
+# ── 6. Extract ltraj metrics into flat data frame ────────────────────────────
+turtles_lt <- ld(ltraj_obj)
+
+# ── 7. Join original columns back (diel_period, sunrise, sunset, lc, etc.) ───
+turtles_lt <- turtles_lt %>%
+  mutate(id = as.integer(id)) %>%  
+  left_join(
+    raw %>% select(id, DateTime, lc, qi, diel_period, sunrise, sunset,
+                   pTime, sTime, pDist, sDist, pSpeed, sSpeed, inAng),
+    by = c("id" = "id", "date" = "DateTime")
+  )
+
+# ── 8. Calculate R2n smoothing and derivatives per turtle ─────────────────────
+turtles_lt <- turtles_lt %>%
+  group_by(id) %>%
+  arrange(date) %>%
+  mutate(
+    R2n_smooth = rollmean(R2n, k = 5, fill = NA),
+    dR2n       = c(NA, diff(R2n_smooth))
+  ) %>%
+  ungroup()
+
+# ── 9. Detect migration end per turtle (both methods) ────────────────────────
+migration_ends <- turtles_lt %>%
+  group_by(id) %>%
+  arrange(date) %>%
+  summarise(
+    # Method 1: asymptote (95th percentile)
+    asymptote   = quantile(R2n_smooth, 0.95, na.rm = TRUE),
+    end_idx_m1  = which(R2n_smooth >= quantile(R2n_smooth, 0.95, na.rm = TRUE))[1],
+    end_time_m1 = date[end_idx_m1],
+
+    # Method 2: first derivative plateau
+    threshold   = 0.01 * max(R2n, na.rm = TRUE),
+    end_idx_m2  = which(abs(dR2n) < (0.01 * max(R2n, na.rm = TRUE)))[1],
+    end_time_m2 = date[end_idx_m2],
+
+    .groups = "drop"
+  )
+
+print(migration_ends %>% select(id, end_time_m1, end_time_m2))
+
+# ── 10. Label migration vs foraging phase (using Method 1 — swap _m1/_m2 to switch) ──
+turtles_lt <- turtles_lt %>%
+  left_join(migration_ends %>% select(id, end_time_m1), by = "id") %>%
+  mutate(phase = ifelse(date <= end_time_m1, "migration", "foraging"))
+
+# ── 11. Plot R2n over time per turtle, coloured by diel period ───────────────
+ggplot(turtles_lt, aes(x = date, y = R2n_smooth, colour = diel_period)) +
+  geom_line(aes(group = id), colour = "grey80", linewidth = 0.3) +   # full track outline
+  geom_point(size = 0.8, alpha = 0.6, na.rm = TRUE) +
+  geom_vline(data = migration_ends,
+             aes(xintercept = as.numeric(end_time_m1)),
+             linetype = "dashed", colour = "red", linewidth = 0.6) +
+  facet_wrap(~ id, scales = "free") +
+  scale_colour_manual(
+    values = c("Day" = "#F4A736", "Night" = "#3B4A8A"),
+    na.value = "grey60"
+  ) +
+  labs(
+    title   = "Net squared displacement over time",
+    subtitle = "Red dashed line = estimated migration end (Method 1: asymptote)",
+    x       = "Date",
+    y       = "R2n smoothed (m²)",
+    colour  = "Diel period"
+  ) +
+  theme_minimal() +
+  theme(strip.text = element_text(size = 7))
+
+# ── 12. Save outputs ──────────────────────────────────────────────────────────
+write.csv(turtles_lt,      "loggerhead_ltraj_full.csv",      row.names = FALSE)
+write.csv(migration_ends,  "loggerhead_migration_ends.csv",  row.names = FALSE)
+
+
+#______ADD COLUMN OF MIGRATION vs FORAGING______
+
+# ── 1. Load data ──────────────────────────────────────────────────────────────
+df <- read.csv("C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_sunrise_sunset_v2.csv")
+
+# ── 2. Define behaviour change points ─────────────────────────────────────────
+
+behaviour_change_x <- list(
+    "62084" =  5935,
+    "62090" =  7868,
+    "133759" = 9675,
+    "133766" = 17306,
+    "133767" = 19472,
+    "133768" = 21900,
+    "196454" = 24708,
+    "196456" = 28731,
+    "196459" = 37979,
+    "196460" = 42134,
+    "196462" = 49703,
+    "196463" = 52094,
+    "196464" = 54882,
+    "196466" = 60723,
+    "196467" = 64289,
+    "196469" = 69089,
+    "196473" = 78964
+)
+
+# ── 3. Assign behaviour labels ────────────────────────────────────────────────
+assign_behaviour <- function(turtle_id, x) {
+  id_key <- as.character(turtle_id)
+  
+  if (!id_key %in% names(behaviour_change_x)) {
+    return("excluded")
+  }
+  
+  change_x <- behaviour_change_x[[id_key]]
+  
+  if (is.na(change_x)) {
+    return("MISSING_CHANGE_POINT")
+  }
+  
+  if (x < change_x) "migration" else "foraging"
+}
+
+df$behaviour <- mapply(assign_behaviour, df$id, df$X)
+
+# ── 4. Quick sanity check ─────────────────────────────────────────────────────
+cat("Behaviour value counts:\n")
+print(table(df$behaviour))
+cat("\n")
+
+# Show the transition rows for each turtle so you can verify
+usable_ids <- names(Filter(function(v) !is.na(v), behaviour_change_x))
+
+if (length(usable_ids) > 0) {
+  cat("Transition check (rows around each change point):\n")
+  for (tid in usable_ids) {
+    change_x <- behaviour_change_x[[tid]]
+    window <- df[df$id == as.integer(tid) & df$X >= (change_x - 2) & df$X <= (change_x + 2), ]
+    cat(sprintf("\n  Turtle %s (change at X=%d):\n", tid, change_x))
+    print(window[, c("X", "id", "DateTime", "behaviour")])
+  }
+}
+
+# ── 5. Save output ────────────────────────────────────────────────────────────
+write.csv(df, "C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_behaviour.csv", row.names = FALSE)
+cat("\nSaved to loggerhead_with_behaviour.csv\n")
+```
+
+```{r, eval=FALSE}
+library(dplyr)
+library(lubridate)
+library(sp)
+library(sf)
+library(adehabitatHR)
+library(adehabitatLT)
+
+# --- Load & format data ---
+forage_raw <- read.csv("C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_behaviour.csv")
+forage_raw <- forage_raw %>%
+  mutate(
+    DateTime    = as.POSIXct(trimws(DateTime), format = "%m/%d/%Y %H:%M", tz = "Australia/Brisbane"),
+    DateTime    = force_tz(DateTime, "Australia/Brisbane"),
+    id          = as.character(id)
+  ) %>%
+  filter(!is.na(diel_period))
+
+# --- UTM zone lookup per turtle (fill in any missing IDs after checking) ---
+utm_zones <- c(
+  "62084"  = 55,
+  "62090"  = 56,
+  "133759" = 56,
+  "133766" = 56,
+  "133767" = 54,
+  "133768" = 54,
+  "196454" = 55,
+  "196456" = 55,
+  "196459" = 56,
+  "196460" = 55,
+ # "196462" = 55,  # spans 54-55
+  "196463" = 56,
+  "196464" = 56,
+  "196466" = 54,
+  "196467" = 56,
+  "196469" = 53,
+  "196473" = 55
+)
+
+# --- BRB parameters ---
+tmax <- 14 * 60 * 60
+lmin <- 50
+hmin <- 100
+
+# --- Base output directory ---
+base_outdir <- "C:/Users/mcdou/OneDrive/Desktop/BaileyData/KML_HR_Files/"
+
+# --- Get list of turtles that have foraging data ---
+turtle_ids <- forage_raw %>%
+  filter(behaviour == "foraging") %>%
+  pull(id) %>%
+  unique()
+
+cat("Turtles with foraging data:", paste(turtle_ids, collapse = ", "), "\n\n")
+
+area_results <- data.frame(
+  turtle_id  = character(),
+  contour    = character(),
+  period     = character(),
+  percent    = integer(),
+  area_km2   = numeric(),
+  stringsAsFactors = FALSE
+)
+
+# --- Loop over each turtle ---
+for (tid in turtle_ids) {
+
+  cat("Processing turtle:", tid, "\n")
+
+  # Check UTM zone is defined
+  if (!tid %in% names(utm_zones)) {
+    warning(paste("No UTM zone defined for turtle", tid, "- skipping"))
+    next
+  }
+
+  zone <- utm_zones[tid]
+  crs_utm <- paste0("+proj=utm +zone=", zone, " +south +datum=WGS84")
+  epsg    <- as.integer(32700 + zone)  # e.g. zone 54 south = EPSG 32754
+
+  # --- Convert to UTM for this turtle ---
+  turtle_raw <- forage_raw[forage_raw$id == tid & forage_raw$behaviour == "foraging", ]
+
+  if (nrow(turtle_raw) < 10) {
+    warning(paste("Too few foraging points for turtle", tid, "- skipping"))
+    next
+  }
+
+  coordinates(turtle_raw) <- ~ lon + lat
+  proj4string(turtle_raw) <- CRS("+proj=longlat +datum=WGS84")
+  turtle_utm <- spTransform(turtle_raw, CRS(crs_utm))
+
+  # --- Split by diel period ---
+  t_day   <- turtle_utm[turtle_utm$diel_period == "Day",   ]
+  t_night <- turtle_utm[turtle_utm$diel_period == "Night", ]
+
+  # --- Clean: remove NA datetimes ---
+  t_day   <- t_day[!is.na(t_day$DateTime),     ]
+  t_night <- t_night[!is.na(t_night$DateTime), ]
+
+  # --- Clean: remove date-only entries (midnight) ---
+  t_day   <- t_day[format(t_day$DateTime,     "%H:%M:%S") != "00:00:00", ]
+  t_night <- t_night[format(t_night$DateTime, "%H:%M:%S") != "00:00:00", ]
+
+  # --- Clean: remove duplicate timestamps ---
+  t_day   <- t_day[!duplicated(t_day$DateTime),     ]
+  t_night <- t_night[!duplicated(t_night$DateTime), ]
+
+  # --- Clean: sort chronologically ---
+  t_day   <- t_day[order(t_day$DateTime),     ]
+  t_night <- t_night[order(t_night$DateTime), ]
+
+  cat("  Day points:", nrow(t_day), "| Night points:", nrow(t_night), "\n")
+
+  # --- Build trajectories and BRB (skip if too few points) ---
+  ud_day   <- NULL
+  ud_night <- NULL
+
+  if (nrow(t_day) >= 10) {
+    ltraj_day <- as.ltraj(
+      coordinates(t_day),
+      date   = t_day$DateTime,
+      id     = t_day$id,
+      burst  = t_day$id,
+      typeII = TRUE
+    )
+    ud_day <- tryCatch(
+      BRB(ltraj_day, D = BRB.D(ltraj_day, Tmax = tmax, Lmin = lmin),
+          Tmax = tmax, Lmin = lmin, hmin = hmin, b = TRUE, extent = 0.5),
+      error = function(e) { warning(paste("BRB failed for", tid, "day:", e$message)); NULL }
+    )
+  } else {
+    warning(paste("Too few day points for turtle", tid, "- skipping day BRB"))
+  }
+
+  if (nrow(t_night) >= 10) {
+    ltraj_night <- as.ltraj(
+      coordinates(t_night),
+      date   = t_night$DateTime,
+      id     = t_night$id,
+      burst  = t_night$id,
+      typeII = TRUE
+    )
+    ud_night <- tryCatch(
+      BRB(ltraj_night, D = BRB.D(ltraj_night, Tmax = tmax, Lmin = lmin),
+          Tmax = tmax, Lmin = lmin, hmin = hmin, b = TRUE, extent = 0.5),
+      error = function(e) { warning(paste("BRB failed for", tid, "night:", e$message)); NULL }
+    )
+  } else {
+    warning(paste("Too few night points for turtle", tid, "- skipping night BRB"))
+  }
+
+  # --- Build contour list for this turtle ---
+  contours <- list()
+  if (!is.null(ud_day)) {
+    contours[[paste0(tid, "_day_95")]] <- list(ud = ud_day,   pct = 95)
+    contours[[paste0(tid, "_day_50")]] <- list(ud = ud_day,   pct = 50)
+  }
+  if (!is.null(ud_night)) {
+    contours[[paste0(tid, "_night_95")]] <- list(ud = ud_night, pct = 95)
+    contours[[paste0(tid, "_night_50")]] <- list(ud = ud_night, pct = 50)
+  }
+
+  if (length(contours) == 0) {
+    warning(paste("No valid contours for turtle", tid, "- skipping KML export"))
+    next
+  }
+
+# --- Export KMLs and calculate areas ---
+  outdir <- paste0(base_outdir, tid, "/")
+
+  for (name in names(contours)) {
+    hr     <- getverticeshr(contours[[name]]$ud, percent = contours[[name]]$pct)
+    hr_sf  <- st_as_sf(hr)
+    st_crs(hr_sf) <- epsg
+    hr_wgs <- st_transform(hr_sf, crs = 4326)
+    st_write(hr_wgs, paste0(outdir, name, ".kml"), driver = "KML", delete_dsn = TRUE)
+
+    # --- Calculate area from UTM projection (more accurate than WGS84) ---
+    area_m2  <- as.numeric(st_area(hr_sf))
+    area_km2 <- round(area_m2 / 1e6, 4)
+
+    period  <- ifelse(grepl("day", name), "Day", "Night")
+    percent <- ifelse(grepl("95", name), 95, 50)
+
+    area_results <- rbind(area_results, data.frame(
+      turtle_id = tid,
+      contour   = name,
+      period    = period,
+      percent   = percent,
+      area_km2  = area_km2,
+      stringsAsFactors = FALSE
+    ))
+  }
+
+  cat("  KMLs exported to:", outdir, "\n\n")
+}
+
+cat("All turtles processed!\n")
+
+# --- After the loop: save area summary ---
+cat("\nHome range area summary:\n")
+print(area_results)
+
+write.csv(
+  area_results,
+  "C:/Users/mcdou/OneDrive/Desktop/BaileyData/homerange_areas.csv",
+  row.names = FALSE
+)
+cat("Area summary saved to homerange_areas.csv\n")
+
+# --- graph comparison of homerange areas ---
+library(ggplot2)
+
+# --- Filter to 50% contours only ---
+area_50 <- area_results[area_results$percent == 50, ]
+
+# --- Box plot ---
+ggplot(area_50, aes(x = period, y = area_km2, fill = period)) +
+  geom_boxplot(outlier.shape = 21, outlier.size = 2) +
+  geom_jitter(width = 0.1, alpha = 0.5, size = 2) +  # shows individual turtle points
+  scale_fill_manual(values = c("Day" = "#F4A460", "Night" = "#4A6FA5")) +
+  labs(
+    x     = "Diel Period",
+    y     = expression("Area (km"^2*")"),
+    fill  = "Diel Period"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold"),
+    legend.position = "none"
+)# removed as x axis a
+
+
+library(ggplot2)
+
+p_box_facet <- ggplot(predicted_6hr %>% filter(!is.na(diel_period)),
+                      aes(x = diel_period, y = g, fill = diel_period)) +
+  geom_boxplot(alpha = 0.8, outlier.size = 0.5) +
+  scale_fill_manual(values = c(
+    "Dawn"   = "#F4A736",
+    "Midday" = "#FFE066",
+    "Dusk"   = "#E07B39",
+    "Night"  = "#3B4A8A"
+  )) +
+  geom_hline(yintercept = 0.5, linetype = "dashed",
+             colour = "red", linewidth = 0.4) +
+  scale_y_continuous(limits = c(0, 1), breaks = c(0, 0.25, 0.5, 0.75, 1.0)) +
+  facet_wrap(~ id) +
+  labs(
+    title = "Movement persistence by diel period — individual turtles",
+    x     = "Diel period",
+    y     = "Gamma (1 = directed, 0 = resident)"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    strip.text      = element_text(size = 7),
+    axis.text.x     = element_text(angle = 45, hjust = 1, size = 6)
+  )
+
+print(p_box_facet)
+
+ggsave("C:/Users/mcdou/OneDrive/Desktop/BaileyData/day_night_barplot_all.png", width = 5, height = 5, dpi = 300)
+```
+
+```{r, eval=FALSE}
+#install.packages("sp")
+#install.packages("adehabitatHR")
+#install.packages("aniMotum", 
+               #  repos = c("https://ianjonsen.r-universe.dev", 
+                          # "https://cloud.r-project.org"))
+library(aniMotum)
+library(dplyr)
+library(sf)
+library(ggplot2)
+
+# ── 1. Load new behaviour file ────────────────────────────────────────────────
+raw <- read.csv("C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_with_behaviour_12hr.csv")
+
+# ── 2.Reformatting ───────────────────────────────
+
+raw <- raw %>%
+  mutate(
+    DateTime    = as.POSIXct(DateTime, format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    sunrise     = as.POSIXct(sunrise,  format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    sunset      = as.POSIXct(sunset,   format = "%m/%d/%Y %H:%M", tz = "UTC"),
+    lc          = "G",
+    diel_period = as.factor(diel_period),
+    behaviour   = as.factor(behaviour)
+  ) %>%
+  filter(!is.na(DateTime), !is.na(lon), !is.na(lat)) %>%
+  arrange(id, DateTime)
+
+# ── 3. Filter to migration only (drops excluded and foraging rows) ────────────
+migration_only <- raw %>%
+  filter(behaviour == "migration")
+
+# Check how many turtles have migration data
+cat("Turtles with migration data:", n_distinct(migration_only$id), "\n")
+cat("IDs:", unique(migration_only$id), "\n")
+
+# ── 4. Remove duplicate timestamps ───────────────────────────────────────────
+migration_only <- migration_only %>%
+  group_by(id, DateTime) %>%
+  slice_max(order_by = qi, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# ── 5. Format tracks for aniMotum ─────────────────────────────────────────────
+tracks <- migration_only %>%
+  select(id, date = DateTime, lc, lon, lat)
+
+# ── 6. Fit movement persistence model ────────────────────────────────────────
+fit <- fit_ssm(
+  tracks,
+  model     = "mp",
+  time.step = 6,
+  control   = ssm_control(verbose = 1)
+)
+
+# ── 7. Check convergence ──────────────────────────────────────────────────────
+fit
+converged <- fit[fit$converged == TRUE, ]
+cat("Converged:", nrow(converged), "of", nrow(fit), "turtles\n")
+
+# ── 8. Extract predicted locations ───────────────────────────────────────────
+predicted <- grab(converged, what = "predicted", as_sf = FALSE)
+
+# ── 9. Join diel_period back using nearest timestamp match ───────────────────
+#attempt 2 
+library(data.table)
+
+# Convert both to data.tables for rolling join
+pred_dt <- data.table(predicted)
+diel_dt <- data.table(migration_only %>% 
+                        select(id, DateTime, diel_period, sunrise, sunset) %>%
+                        mutate(id = as.integer(id)))
+
+# Set keys for joining
+setkey(pred_dt, id, date)
+setkey(diel_dt, id, DateTime)
+
+# Rolling nearest-time join — matches each predicted timestamp to the 
+# closest raw fix timestamp per turtle
+pred_dt[, date := as.POSIXct(date, tz = "UTC")]
+diel_dt[, DateTime := as.POSIXct(DateTime, tz = "UTC")]
+
+# Rename for join
+setnames(diel_dt, "DateTime", "date")
+
+# Make sure id is the same type in both tables before joining
+pred_dt[, id := as.integer(id)]
+diel_dt[, id := as.integer(id)]
+
+# Nearest join within 12 hours maximum (half a day)
+predicted_joined <- diel_dt[pred_dt, roll = "nearest", on = .(id, date)]
+
+# Remove any matches that were more than 12 hours apart
+predicted_joined <- predicted_joined %>%
+  rename(date = date) %>%
+  as.data.frame()
+
+# Check it worked
+cat("diel_period coverage:\n")
+print(table(predicted_joined$diel_period, useNA = "always"))
+
+
+# ── 10. Plot: gamma over time ─────────────────────────────────────────────────
+p1_12 <- ggplot(predicted, aes(x = date, y = g)) +
+  geom_line(colour = "#2196F3", linewidth = 0.6) +
+  geom_hline(yintercept = 0.5, linetype = "dashed",
+             colour = "red", linewidth = 0.4) +
+  facet_wrap(~ id, scales = "free_x") +
+  scale_x_datetime(date_breaks = "1 month", date_labels = "%b %y") +
+  labs(title = "Movement persistence (gamma) over time",
+       x = "Date", y = "Gamma (1 = directed, 0 = resident)") +
+  theme_minimal() +
+  theme(
+    strip.text = element_text(size = 7),
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 6)
+  )
+
+# ── 11. Plot: fitted track map coloured by gamma ──────────────────────────────
+p2_12 <- ggplot(predicted, aes(x = lon, y = lat, colour = g)) +
+  geom_path(linewidth = 0.5) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  scale_colour_viridis_c(
+    option = "plasma",
+    limits = c(0, 1),
+    name   = "Gamma\n(persistence)"
+  ) +
+  facet_wrap(~ id, scales = "free") +
+  labs(title = "Fitted migration tracks",
+       x = "Longitude", y = "Latitude") +
+  theme_minimal() +
+  theme(strip.text = element_text(size = 7))
+
+print(p1_12)
+print(p2_12)
+
+# ── 12. Save output ───────────────────────────────────────────────────────────
+write.csv(predicted, "C:/Users/mcdou/OneDrive/Desktop/BaileyData/loggerhead_mp_migration_only_6hr.csv",
+          row.names = FALSE)
+```
